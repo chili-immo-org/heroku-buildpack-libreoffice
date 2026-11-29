@@ -48,36 +48,23 @@ Cached builds:
 
 ## Updating LibreOffice
 
-Edit the three variables at the top of `bin/compile`:
+A new version needs every pin at the top of `bin/compile` updated together: `LIBREOFFICE_VERSION`, the SHA-256 of the deb archive (`LIBREOFFICE_DEB_SHA256`), of the en-GB langpack (`LIBREOFFICE_LANGPACK_SHA256`) and of the AppImage (`LIBREOFFICE_SHA256`), and the tree digest (`LIBREOFFICE_TREE_SHA256`). chili-immo pins the same values in `scripts/build-scalingo-container.sh`; follow its runbook `docs/runbooks/scalingo-build-parity.md`:
 
-```bash
-LIBREOFFICE_VERSION="26.2.2.2"
-LIBREOFFICE_URL="https://appimages.libreitalia.org/LibreOffice-${LIBREOFFICE_VERSION}.basic-x86_64.AppImage"
-LIBREOFFICE_SHA256="9b9d436e..."
-```
+1. Download the three files from the URLs in `bin/compile` and take each SHA-256 (`sha256sum <file>`).
+2. Compute the tree digest: extract the AppImage (`./LibreOffice.AppImage --appimage-extract`), keep only `squashfs-root/opt` and `squashfs-root/usr`, move what remains to `<dir>/libreoffice-<version>/extracted` and run chili-immo's `scripts/scalingo-libreoffice-cache.sh digest <dir> <version> - - - x86_64`. Build the deb tree the way `from_debs` in `bin/compile` does and check that it gives the same digest.
+3. Update the pins here and in chili-immo, commit here, and pin the new commit in chili-immo's `.buildpacks`.
 
-To get the SHA-256 for a new version:
-
-```bash
-curl -sL "https://appimages.libreitalia.org/LibreOffice-VERSION.basic-x86_64.AppImage" -o /tmp/LibreOffice.AppImage
-shasum -a 256 /tmp/LibreOffice.AppImage
-```
-
-After updating, purge the Heroku build cache so the new version is downloaded:
-
-```bash
-heroku repo:purge_cache -a your-app
-```
+The new version lives in a new cache directory (`libreoffice-<version>`), so no cache purge is needed; the build removes the trees of other versions.
 
 ## How It Works
 
-1. Downloads the LibreOffice AppImage from appimages.libreitalia.org
-2. Verifies the SHA-256 checksum (fails the build on mismatch)
-3. Extracts the AppImage to `vendor/libreoffice/`
+1. Without a cached tree, builds the LibreOffice tree from the official TDF deb archive (falls back to the AppImage), downloading with retries and verifying each file's SHA-256
+2. Publishes the tree to the build cache only when its content digest matches `LIBREOFFICE_TREE_SHA256` (fails the build otherwise)
+3. Copies the tree to `vendor/libreoffice/`
 4. Installs X11 shared libraries (libsm6, libice6, etc.) via apt
 5. Writes a `.profile.d` script to configure PATH and LD_LIBRARY_PATH at runtime
 
-The AppImage and extracted files are cached between builds. Changing the version in `bin/compile` invalidates the cache automatically.
+The extracted tree is cached between builds.
 
 ## License
 

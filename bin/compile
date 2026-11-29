@@ -129,7 +129,11 @@ from_appimage() {
   local work="$1"
   download "$LIBREOFFICE_URL" "$LIBREOFFICE_SHA256" "$work/LibreOffice.AppImage" || return
   chmod a+x "$work/LibreOffice.AppImage" || return
-  (cd "$work" && ./LibreOffice.AppImage --appimage-extract > /dev/null 2>&1) || return
+  if ! (cd "$work" && ./LibreOffice.AppImage --appimage-extract > /dev/null 2> "$work/extract.log"); then
+    cat "$work/extract.log"
+    echo " !     The LibreOffice AppImage extraction failed"
+    return 1
+  fi
   rm -f "$work/LibreOffice.AppImage"
   if [ ! -d "$work/squashfs-root" ]; then
     echo " !     The LibreOffice AppImage extraction produced no squashfs-root"
@@ -175,6 +179,11 @@ mkdir -p "$VENDOR_DIR" "$LO_CACHE_DIR" "$PROFILE_DIR"
 
 # Leftovers of an interrupted build: our staging, upstream's AppImage download.
 rm -rf -- "$LO_CACHE_DIR"/.download.* "$LO_CACHE_DIR/LibreOffice.AppImage" "$LO_CACHE_DIR/squashfs-root"
+# Trees of earlier versions would otherwise stay in the build cache forever.
+for OLD_CACHE in "$CACHE_DIR"/libreoffice-*; do
+  [ -e "$OLD_CACHE" ] || [ -L "$OLD_CACHE" ] || continue
+  [ "$OLD_CACHE" = "$LO_CACHE_DIR" ] || rm -rf -- "$OLD_CACHE"
+done
 
 if [ -d "$LO_CACHE_DIR/extracted" ]; then
   echo "-----> Using cached LibreOffice ${LIBREOFFICE_VERSION}"
