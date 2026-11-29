@@ -1,5 +1,7 @@
 # heroku-buildpack-libreoffice
 
+> **chili-immo fork.** Upstream downloads the AppImage from `appimages.libreitalia.org` in a single attempt, so every build without a cached tree failed while that host's TLS certificate was expired (chili-immo-org/chili-immo#6991). This fork installs the same LibreOffice tree, built from the official TDF deb archive (`downloadarchive.documentfoundation.org`) with retries and SHA-256 checks, falls back to the upstream AppImage, and publishes a tree only when its content digest matches `LIBREOFFICE_TREE_SHA256`. The apt dependencies and the runtime environment are unchanged. Deployments pin a commit of this repository; never rewrite its history.
+
 A Heroku buildpack that installs LibreOffice for document conversion (e.g. DOCX to PDF) on the heroku-24 stack.
 
 This is a single buildpack that replaces the need for both [heroku-buildpack-apt](https://github.com/heroku/heroku-buildpack-apt) and a separate LibreOffice buildpack. It installs LibreOffice via AppImage and its required X11 system dependencies via apt, all in one step.

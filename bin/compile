@@ -5,9 +5,28 @@ set -eo pipefail
 # =============================================================================
 # Configuration
 # =============================================================================
+# chili-immo fork: the same LibreOffice tree as upstream, fetched with retries
+# from the official TDF download archive first and from the upstream AppImage
+# host only as a fallback (chili-immo-org/chili-immo#6991). chili-immo's
+# scripts/build-scalingo-container.sh pins the same values; bump both together.
 LIBREOFFICE_VERSION="26.2.2.2"
+
+# Primary source: the TDF deb archive plus the en-GB langpack. loaih builds the
+# AppImage from exactly these debs, so both sources yield the same tree.
+LIBREOFFICE_DEB_BASE_URL="https://downloadarchive.documentfoundation.org/libreoffice/old/${LIBREOFFICE_VERSION}/deb/x86_64"
+LIBREOFFICE_DEB_URL="${LIBREOFFICE_DEB_BASE_URL}/LibreOffice_${LIBREOFFICE_VERSION}_Linux_x86-64_deb.tar.gz"
+LIBREOFFICE_DEB_SHA256="aa2815afe97e45dc02e446c43e24232f1d78941aee1081c95d871e05d74062e8"
+LIBREOFFICE_LANGPACK_URL="${LIBREOFFICE_DEB_BASE_URL}/LibreOffice_${LIBREOFFICE_VERSION}_Linux_x86-64_deb_langpack_en-GB.tar.gz"
+LIBREOFFICE_LANGPACK_SHA256="132727a3ebeef533c2b4c1e3f1598a3ce1a0c846259dd6b92a6ee962cdaee50e"
+
+# Fallback source: the upstream AppImage.
 LIBREOFFICE_URL="https://appimages.libreitalia.org/LibreOffice-${LIBREOFFICE_VERSION}.basic-x86_64.AppImage"
 LIBREOFFICE_SHA256="9b9d436e7ab2bf2783d4d22e5d0a93748d2a809e22fe32f215ce19e78d0e96a0"
+
+# Content digest of the installed payload (the `opt` and `usr` directories). A
+# source is used only when its tree matches; chili-immo's
+# scripts/scalingo-libreoffice-cache.sh computes the same digest (`digest` mode).
+LIBREOFFICE_TREE_SHA256="7962737a9c8ee0bce440e2411a9dd2d602817f3f6f9f40150ff1290a35b15408"
 
 APT_PACKAGES=(
   libsm6
@@ -34,36 +53,133 @@ APT_CACHE_DIR="$CACHE_DIR/apt-packages"
 PROFILE_DIR="$BUILD_DIR/.profile.d"
 
 # =============================================================================
-# LibreOffice AppImage
+# LibreOffice tree
 # =============================================================================
+# The source builders run as `if` conditions, where errexit is off: every step
+# returns its own failure.
+
+# Downloads with retries; a stalled transfer (under 1 KiB/s for 60 s) fails and
+# is retried like a reset. The file counts only with the pinned checksum.
+download() {
+  local source_url="$1" expected_sha256="$2" output="$3" actual_sha256
+  curl --fail --location --silent --show-error --connect-timeout 30 --speed-limit 1024 --speed-time 60 \
+    --retry 4 --retry-all-errors --retry-delay 15 "$source_url" --output "$output" || return
+  actual_sha256=$(sha256sum "$output" | awk '{print $1}')
+  if [ "$actual_sha256" != "$expected_sha256" ]; then
+    echo " !     SHA-256 checksum mismatch for $source_url"
+    echo " !     Expected: $expected_sha256"
+    echo " !     Actual:   $actual_sha256"
+    return 1
+  fi
+  echo "       Checksum verified: $(basename "$source_url")"
+}
+
+# Directory paths, symlink targets, owner-executable bits and file contents.
+tree_digest() {
+  (
+    cd "$1" || exit
+    {
+      find . -type d | sed "s/^/d /"
+      find . -type l | while IFS= read -r link; do printf "l %s %s\n" "$link" "$(readlink "$link")"; done
+      find . -type f -perm -0100 | sed "s/^/x /"
+      find . -type f -exec sha256sum {} +
+    } | LC_ALL=C sort | sha256sum | awk '{print $1}'
+  )
+}
+
+# Removes everything but `opt` and `usr`, the directories installed below.
+keep_payload() {
+  local entry
+  for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    [ "$entry" = "$1/opt" ] || [ "$entry" = "$1/usr" ] || rm -rf -- "$entry" || return
+  done
+}
+
+# From the TDF deb archives, laid out like the AppImage: loaih drops the Debian
+# menu entries (`usr/lib`, `usr/local`) and links `usr/bin/<product>` to
+# soffice.bin. `dpkg-deb -x` runs no maintainer scripts.
+from_debs() {
+  local work="$1" deb product
+  local -a products
+  download "$LIBREOFFICE_DEB_URL" "$LIBREOFFICE_DEB_SHA256" "$work/debs.tar.gz" || return
+  download "$LIBREOFFICE_LANGPACK_URL" "$LIBREOFFICE_LANGPACK_SHA256" "$work/langpack.tar.gz" || return
+  mkdir "$work/archives" "$work/tree" || return
+  tar -xzf "$work/debs.tar.gz" -C "$work/archives" || return
+  tar -xzf "$work/langpack.tar.gz" -C "$work/archives" || return
+  rm -f "$work/debs.tar.gz" "$work/langpack.tar.gz"
+  for deb in "$work"/archives/*/DEBS/*.deb; do
+    [ -f "$deb" ] || continue
+    dpkg-deb -x "$deb" "$work/tree" || return
+  done
+  rm -rf -- "$work/archives"
+  products=("$work"/tree/opt/*/)
+  if [ ${#products[@]} -ne 1 ] || [ ! -d "${products[0]}program" ]; then
+    echo " !     The LibreOffice debs contain no single opt/<product>/program directory"
+    return 1
+  fi
+  product=$(basename "${products[0]}")
+  rm -rf -- "$work/tree/usr/lib" "$work/tree/usr/local" || return
+  mkdir -p "$work/tree/usr/bin" || return
+  ln -s "../../opt/$product/program/soffice.bin" "$work/tree/usr/bin/$product"
+}
+
+# From the upstream AppImage, extracted the way upstream did.
+from_appimage() {
+  local work="$1"
+  download "$LIBREOFFICE_URL" "$LIBREOFFICE_SHA256" "$work/LibreOffice.AppImage" || return
+  chmod a+x "$work/LibreOffice.AppImage" || return
+  (cd "$work" && ./LibreOffice.AppImage --appimage-extract > /dev/null 2>&1) || return
+  rm -f "$work/LibreOffice.AppImage"
+  if [ ! -d "$work/squashfs-root" ]; then
+    echo " !     The LibreOffice AppImage extraction produced no squashfs-root"
+    return 1
+  fi
+  mv "$work/squashfs-root" "$work/tree"
+}
+
+STAGING=""
+trap '[ -z "$STAGING" ] || rm -rf -- "$STAGING"' EXIT
+
+prepare_libreoffice() {
+  local source work
+  STAGING=$(mktemp -d "$LO_CACHE_DIR/.download.XXXXXXXX")
+  for source in debs appimage; do
+    work="$STAGING/$source"
+    mkdir "$work"
+    echo "-----> Downloading LibreOffice ${LIBREOFFICE_VERSION} (${source} source)"
+    if ! "from_$source" "$work"; then
+      echo " !     LibreOffice ${LIBREOFFICE_VERSION} could not be prepared from the ${source} source"
+      rm -rf -- "$work"
+      continue
+    fi
+    keep_payload "$work/tree"
+    echo "       Verifying the tree digest"
+    if [ "$(tree_digest "$work/tree")" != "$LIBREOFFICE_TREE_SHA256" ]; then
+      echo " !     LibreOffice ${LIBREOFFICE_VERSION} from the ${source} source does not match the pinned tree digest"
+      rm -rf -- "$work"
+      continue
+    fi
+    # Builds trust an existing `extracted` directory: publish it only complete.
+    mv "$work/tree" "$LO_CACHE_DIR/extracted"
+    rm -rf -- "$STAGING"
+    STAGING=""
+    echo "       Prepared LibreOffice ${LIBREOFFICE_VERSION} from the ${source} source"
+    return 0
+  done
+  echo " !     No source provided a verified LibreOffice ${LIBREOFFICE_VERSION}"
+  return 1
+}
+
 mkdir -p "$VENDOR_DIR" "$LO_CACHE_DIR" "$PROFILE_DIR"
+
+# Leftovers of an interrupted build: our staging, upstream's AppImage download.
+rm -rf -- "$LO_CACHE_DIR"/.download.* "$LO_CACHE_DIR/LibreOffice.AppImage" "$LO_CACHE_DIR/squashfs-root"
 
 if [ -d "$LO_CACHE_DIR/extracted" ]; then
   echo "-----> Using cached LibreOffice ${LIBREOFFICE_VERSION}"
 else
-  echo "-----> Downloading LibreOffice ${LIBREOFFICE_VERSION}"
-  APPIMAGE_PATH="$LO_CACHE_DIR/LibreOffice.AppImage"
-  curl -sL "$LIBREOFFICE_URL" -o "$APPIMAGE_PATH"
-
-  echo "       Verifying SHA-256 checksum"
-  ACTUAL_SHA256=$(sha256sum "$APPIMAGE_PATH" | awk '{print $1}')
-  if [ "$ACTUAL_SHA256" != "$LIBREOFFICE_SHA256" ]; then
-    echo " !     SHA-256 checksum mismatch!"
-    echo " !     Expected: $LIBREOFFICE_SHA256"
-    echo " !     Actual:   $ACTUAL_SHA256"
-    echo " !     The download may be corrupted or tampered with."
-    echo " !     Update LIBREOFFICE_SHA256 in bin/compile if upgrading."
-    rm -f "$APPIMAGE_PATH"
-    exit 1
-  fi
-  echo "       Checksum verified"
-
-  echo "       Extracting AppImage"
-  cd "$LO_CACHE_DIR"
-  chmod a+x "$APPIMAGE_PATH"
-  "$APPIMAGE_PATH" --appimage-extract > /dev/null 2>&1
-  mv squashfs-root extracted
-  rm -f "$APPIMAGE_PATH"
+  prepare_libreoffice
 fi
 
 echo "       Installing to vendor/libreoffice"
